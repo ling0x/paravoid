@@ -1,6 +1,6 @@
 [package]
 name = "paravoid"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [[bin]]
@@ -14,13 +14,20 @@ redb = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
+# Symmetric encryption
 aes-gcm = "0.10"
-base64 = "0.22"
-rand = "0.8"
+# Post-quantum KEM: FIPS 203 ML-KEM-768 (CRYSTALS-Kyber)
+ml-kem = { version = "0.3", features = ["mlkem768"] }
+# HKDF for combining classical + PQ shared secrets
+hkdf = "0.12"
 sha2 = "0.10"
+# Utilities
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
 tower-http = { version = "0.5", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "1"
-hex = "0.4"
 chrono = { version = "0.4", features = ["serde"] }
+anyhow = "1"

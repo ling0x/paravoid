@@ -27,38 +27,42 @@ fn now_unix() -> u64 {
 
 /// POST /api/secrets
 /// Body: { "message": "...", "ttl_secs": 3600 }
-/// Creates an encrypted one-time secret and returns the ID + decryption key.
+///
+/// Encrypts with hybrid ML-KEM-768 + AES-256-GCM.
+/// Returns id + dk + classical_secret to the creator (NEVER stored).
 pub async fn create_secret(
     State(db): State<Arc<Database>>,
     Json(payload): Json<CreateSecretRequest>,
 ) -> Result<Json<CreateSecretResponse>, AppError> {
     let id = Uuid::new_v4().to_string();
-    let key = crypto::generate_key();
-    let (ciphertext, nonce) = crypto::encrypt(&payload.message, &key)?;
+    let enc = crypto::encrypt(&payload.message)?;
 
     let ttl = payload.ttl_secs.unwrap_or(DEFAULT_TTL_SECS);
     let expires_at = now_unix() + ttl;
 
     let record = SecretRecord {
-        ciphertext,
-        nonce,
+        ciphertext: enc.ciphertext,
+        nonce: enc.nonce,
+        ek_hex: enc.ek_hex,
+        ct_kem_hex: enc.ct_kem_hex,
         expires_at,
     };
 
     db.insert(&id, &record)?;
 
-    tracing::info!(id = %id, expires_at = expires_at, "Secret created");
+    tracing::info!(id = %id, expires_at = expires_at, "Secret created (hybrid PQ+classical)");
 
     Ok(Json(CreateSecretResponse {
         link: format!("/api/secrets/{}/reveal", id),
         id,
-        key,
+        dk: enc.dk_hex,
+        classical_secret: enc.classical_secret_hex,
         expires_at,
     }))
 }
 
 /// GET /api/secrets/:id
-/// Checks if the secret exists and is still valid (metadata only, no plaintext).
+/// Metadata check — existence and expiry only, no ciphertext exposed.
 pub async fn peek_secret(
     State(db): State<Arc<Database>>,
     Path(id): Path<String>,
@@ -66,7 +70,6 @@ pub async fn peek_secret(
     let record = db.peek(&id)?.ok_or(AppError::NotFound)?;
 
     if now_unix() > record.expires_at {
-        // Clean up expired record
         let _ = db.take(&id);
         return Err(AppError::Expired);
     }
@@ -80,29 +83,39 @@ pub async fn peek_secret(
 
 #[derive(Debug, Deserialize)]
 pub struct RevealRequest {
-    /// The decryption key (provided by the client who received the link)
-    pub key: String,
+    /// ML-KEM-768 decapsulation key (hex) — from the creator
+    pub dk: String,
+    /// Classical random secret (hex) — from the creator
+    pub classical_secret: String,
 }
 
 /// POST /api/secrets/:id/reveal
-/// Body: { "key": "<hex-key>" }
-/// Decrypts, returns plaintext, then PERMANENTLY DELETES the record.
-/// After this call the secret is gone forever.
+/// Body: { "dk": "<hex>", "classical_secret": "<hex>" }
+///
+/// Atomically deletes the record FIRST, then decrypts.
+/// The server re-derives the AES key using both components — if either is
+/// wrong the decryption fails with a 500 crypto error.
 pub async fn reveal_secret(
     State(db): State<Arc<Database>>,
     Path(id): Path<String>,
     Json(payload): Json<RevealRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    // Atomically remove — after this the secret is gone
+    // Atomically remove — after this the secret is gone regardless of outcome
     let record = db.take(&id)?.ok_or(AppError::NotFound)?;
 
     if now_unix() > record.expires_at {
         return Err(AppError::Expired);
     }
 
-    let plaintext = crypto::decrypt(&record.ciphertext, &record.nonce, &payload.key)?;
+    let plaintext = crypto::decrypt(
+        &payload.dk,
+        &payload.classical_secret,
+        &record.ct_kem_hex,
+        &record.ciphertext,
+        &record.nonce,
+    )?;
 
-    tracing::info!(id = %id, "Secret revealed and deleted");
+    tracing::info!(id = %id, "Secret revealed and permanently deleted");
 
     Ok(Json(serde_json::json!({
         "id": id,
